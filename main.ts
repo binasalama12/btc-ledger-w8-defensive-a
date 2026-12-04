@@ -1,274 +1,301 @@
-// BTC Ledger bot — variant w8 "Defensive-A"
+// Defensive-A — a near-passive BTC Ledger bot.
 //
-// Strategy in plain language:
-// The prize only requires at least one filled trade, but every trade costs a
-// 0.3% fee and every open position risks a drawdown, and the final score
-// multiplies the ending BTC balance by (1 - worst drawdown). So the cheapest
-// way to stay eligible is to trade exactly once, small and early, and then
-// sit in BTC for the rest of the window:
+// Why so quiet? The prize only requires at least one filled trade, but the
+// score is final BTC multiplied by (1 - worst drawdown). Every extra trade
+// pays the 0.3% fee twice over (in and out) and every hour spent holding a
+// volatile asset risks a drawdown that is multiplied against the whole
+// balance. So the cheapest eligible strategy is: make ONE small, early
+// trade, get out quickly, and then sit in BTC for the rest of the window.
 //
-//   * At step 8, look at each asset's trailing 8-step return and buy the
-//     leader with pct 20 (the smallest size the market allows). The buy is
-//     decided on the leader's own candle line, and the moment the order is
-//     placed the state machine locks into an "ordered" phase — without that
-//     lock, the other assets' lines in the same step could each place their
-//     own order and the bot would trade more than once.
-//   * Exit the position with a pct 100 sell as soon as the held asset's close
-//     is +1.5% or -1.5% versus the close at entry, or after 16 steps held,
-//     whichever comes first.
-//   * If the buy never fills (the asset has no candle on the next step), the
-//     chance is gone: stay out forever rather than chasing a later entry.
+// Plan:
+//   * Steps 0..7: just watch, recording closes.
+//   * Step 8: rank the assets by their trailing 8-step return. When the
+//     line of the current leader itself arrives, buy it with pct 20 (the
+//     market minimum). The moment that order is placed the phase flips to
+//     "buy-ordered", so the other assets' lines in the same step cannot
+//     place a second order — one trade means one trade.
+//   * While holding: sell everything (pct 100) as soon as the latest close
+//     is +1.5% or -1.5% versus the entry close, or once 16 steps have been
+//     held, whichever comes first.
+//   * If the buy order lapses (the asset has no candle on the next step),
+//     stay out forever. Chasing a second entry would break the whole idea.
 //
-// The bot keeps an exact integer mirror of the exchange account (bigint
-// pBTC everywhere, same fill/floor rules as the ledger) so its sizing and
-// its idea of the position never drift from the real account.
+// The bot keeps an exact bigint mirror of the account: buys are sized from
+// total equity (BTC balance plus every position marked at its latest
+// close), fills happen at the next candle's open with the 0.3% fee, and a
+// pending order is settled — or dropped as lapsed — when a line arrives,
+// before that line's decision is made.
 
-import { createInterface } from "node:readline";
+import * as readline from "node:readline";
 
 // ---------------------------------------------------------------------------
-// Constants from the market rules
+// Constants of the strategy (kept together so tuning is a one-line change).
 // ---------------------------------------------------------------------------
+const ENTRY_STEP = 8; // decide the single entry on this step
+const ENTRY_PCT = 20; // market minimum size, percent of total equity
+const TAKE_PROFIT_PPM = 1_015_000n; // +1.5% versus the entry close
+const STOP_LOSS_PPM = 985_000n; //     -1.5% versus the entry close
+const MAX_HOLD_STEPS = 16; //          time stop, counted from the fill step
+const TRAILING_STEPS = 8; //           momentum look-back for picking the leader
 
 const ONE = 1_000_000_000_000n; // starting BTC balance, in pBTC
-const UNIT = 1_000_000_000_000n; // quantities are counted in 10^-12 units
-const FEE_NUM = 9970n; // fills keep 99.7% (0.3% fee)
-const FEE_DEN = 10000n;
-
-const ASSET_ORDER = ["ETH", "SOL", "RAY"];
-
-// Strategy parameters
-const ENTRY_STEP = 8; // step on which the single entry is decided
-const LOOKBACK = 8; // trailing return window, in steps
-const ENTRY_PCT = 20; // market minimum size
-const EXIT_PCT = 100; // sell the whole position
-const TAKE_PROFIT_X1000 = 1015n; // +1.5% vs entry close (parts per 1000)
-const STOP_LOSS_X1000 = 985n; // -1.5% vs entry close
-const MAX_HOLD_STEPS = 16; // time stop
+const SCALE = 1_000_000_000_000n; // quantities are counted in 10^-12 units
+const FEE_NUM = 9_970n; // 0.3% fee: keep 9970 / 10000 of every fill
+const FEE_DEN = 10_000n;
 
 // ---------------------------------------------------------------------------
-// Account mirror
+// Account mirror types.
 // ---------------------------------------------------------------------------
-
 type PendingOrder = {
-  kind: "buy" | "sell";
-  spend: bigint; // buys: pBTC committed at decision time
-  qty: bigint; // sells: quantity committed at decision time
-  step: number; // step the order was decided on
+  side: "buy" | "sell";
+  step: number; // step on which the order was decided
+  spend: bigint; // buy only: pBTC reserved for the purchase
+  qty: bigint; // sell only: quantity to hand over at the fill
 };
 
 type AssetState = {
-  closes: bigint[]; // every close seen, in arrival order
-  mark: bigint; // latest close (0 before the first candle)
-  qty: bigint; // units currently held
+  closes: bigint[]; // one close per step on which this asset appeared
+  mark: bigint; // latest close seen (0 before the first line)
+  qty: bigint; // quantity currently held
   pending: PendingOrder | null;
 };
 
-const assets = new Map<string, AssetState>();
-for (const name of ASSET_ORDER) {
+// The whole strategy is this little phase machine. "buy-ordered" and
+// "sell-ordered" exist as separate phases (rather than re-deriving the
+// state from the pending order) because the lock must engage at placement
+// time, in the middle of a step, before any other asset's line is read.
+type Phase =
+  | "watching" // no trade yet, waiting for the entry step
+  | "buy-ordered" // the one buy is placed, waiting for its fill or lapse
+  | "holding" // position is open, watching for an exit trigger
+  | "sell-ordered" // exit order placed, waiting for its fill or lapse
+  | "done" // round trip finished: BTC forever
+  | "stuck-out"; // the buy lapsed: stay out forever
+
+const ASSET_NAMES = ["ETH", "SOL", "RAY"] as const;
+type AssetName = (typeof ASSET_NAMES)[number];
+
+const assets = new Map<AssetName, AssetState>();
+for (const name of ASSET_NAMES) {
   assets.set(name, { closes: [], mark: 0n, qty: 0n, pending: null });
 }
 
 let btcBalance = ONE;
+let phase: Phase = "watching";
+let heldAsset: AssetName | null = null; // asset of the buy (ordered or held)
+let entryClose = 0n; // close on the entry decision line
+let fillStep = -1; // step on which the buy filled
+
+// Step counting: a step is a distinct timestamp, numbered from 0 in the
+// order timestamps first appear.
+let currentStep = -1;
+let lastTimestamp: string | null = null;
 
 // Marked value of a quantity at a price, exactly as the ledger computes it.
-function valueAt(qty: bigint, price: bigint): bigint {
-  return (qty * price) / UNIT;
+function valueOf(qty: bigint, price: bigint): bigint {
+  return (qty * price) / SCALE;
 }
 
-// Total equity E: BTC balance plus every position marked at its latest close.
+// Total equity E: BTC balance plus all positions at their latest close.
 function totalEquity(): bigint {
   let total = btcBalance;
   for (const state of assets.values()) {
-    total += valueAt(state.qty, state.mark);
+    if (state.qty > 0n && state.mark > 0n) total += valueOf(state.qty, state.mark);
   }
   return total;
 }
 
-// ---------------------------------------------------------------------------
-// Strategy state machine
-// ---------------------------------------------------------------------------
-
-// "watch"   -> no trade yet, waiting for the entry step
-// "ordered" -> the single buy has been placed; locked, nothing else may act
-// "holding" -> the buy filled, waiting for an exit trigger
-// "exiting" -> the sell has been placed; locked until it settles
-// "done"    -> position closed (or the buy lapsed): BTC forever
-type Phase = "watch" | "ordered" | "holding" | "exiting" | "done";
-let phase: Phase = "watch";
-
-let chosenAsset: string | null = null; // asset of the single trade
-let entryClose = 0n; // chosen asset's close on the entry step
-let fillStep = -1; // step on which the buy filled
-let fallbackLeader: string | null = null; // leader snapshot if step 8 misfires
-
-// Step counting: distinct `t` values in arrival order, first one is step 0.
-let currentStep = -1;
-let lastT: string | null = null;
-
-// Trailing return of an asset as a ratio pair (latest close over the close
-// LOOKBACK steps earlier), so returns of different assets can be compared
-// exactly by cross-multiplication, with no floating point anywhere.
-function trailingReturn(state: AssetState): { now: bigint; base: bigint } | null {
-  const n = state.closes.length;
-  if (n < 2) return null;
-  const baseIdx = n - 1 - LOOKBACK >= 0 ? n - 1 - LOOKBACK : 0;
-  return { now: state.closes[n - 1], base: state.closes[baseIdx] };
-}
-
-// Name of the asset with the best trailing return right now, using whatever
-// closes have arrived so far. Ties go to the earlier asset in ASSET_ORDER.
-function currentLeader(): string | null {
-  let leader: string | null = null;
-  let leaderRet: { now: bigint; base: bigint } | null = null;
-  for (const name of ASSET_ORDER) {
-    const ret = trailingReturn(assets.get(name)!);
-    if (ret === null) continue;
-    if (
-      leaderRet === null ||
-      ret.now * leaderRet.base > leaderRet.now * ret.base
-    ) {
-      leader = name;
-      leaderRet = ret;
+// pBTC already committed to buy orders that have not filled yet.
+function reservedSpends(): bigint {
+  let total = 0n;
+  for (const state of assets.values()) {
+    if (state.pending !== null && state.pending.side === "buy") {
+      total += state.pending.spend;
     }
   }
-  return leader;
+  return total;
 }
 
-// ---------------------------------------------------------------------------
-// Order settlement (runs when a line arrives, before any decision)
-// ---------------------------------------------------------------------------
-
-function settlePending(name: string, state: AssetState, open: bigint): void {
+// Settle this asset's pending order against the candle that just arrived.
+// A fill happens only when this candle is exactly one step after the order
+// was placed, at this candle's open; a larger gap means the order lapsed.
+function settlePending(
+  name: AssetName,
+  state: AssetState,
+  open: bigint,
+): void {
   const order = state.pending;
   if (order === null) return;
+  state.pending = null;
 
-  if (currentStep === order.step + 1) {
-    // Fill at this candle's open.
-    if (order.kind === "buy") {
-      const qty = (((order.spend * FEE_NUM) / FEE_DEN) * UNIT) / open;
-      state.qty += qty;
-      btcBalance -= order.spend;
-      fillStep = currentStep;
+  if (currentStep !== order.step + 1) {
+    // Lapsed. A lapsed buy ends the strategy (stay out forever); a lapsed
+    // sell simply returns us to holding, so the exit can be tried again on
+    // this very line — the trigger that caused it is presumably still true.
+    if (order.side === "buy") {
+      phase = "stuck-out";
+      heldAsset = null;
+    } else if (phase === "sell-ordered") {
       phase = "holding";
-    } else {
-      const proceeds = (valueAt(order.qty, open) * FEE_NUM) / FEE_DEN;
-      state.qty -= order.qty;
-      btcBalance += proceeds;
-      phase = "done";
     }
-  } else if (currentStep > order.step + 1) {
-    // The asset had no candle on the step after the order: it lapsed.
-    if (order.kind === "buy") {
-      // Design rule: a lapsed buy means stay out forever.
+    return;
+  }
+
+  if (order.side === "buy") {
+    const afterFee = (order.spend * FEE_NUM) / FEE_DEN;
+    state.qty = (afterFee * SCALE) / open;
+    btcBalance -= order.spend;
+    fillStep = currentStep;
+    phase = "holding";
+  } else {
+    const gross = valueOf(order.qty, open);
+    btcBalance += (gross * FEE_NUM) / FEE_DEN;
+    state.qty -= order.qty;
+    if (state.qty <= 0n) {
+      state.qty = 0n;
       phase = "done";
-    } else {
-      // A lapsed sell leaves the position open; go back to watching for
-      // the exit trigger so the sell can be placed again.
+      heldAsset = null;
+    } else if (phase === "sell-ordered") {
+      // A partial sell should not happen (we always sell pct 100), but if
+      // the mirror ever disagrees, keep managing what is left.
       phase = "holding";
     }
   }
-  // currentStep === order.step cannot occur for this asset: while one of its
-  // orders is pending we answer hold for it, and it prints once per step.
-  state.pending = null;
 }
 
-// ---------------------------------------------------------------------------
-// Decisions
-// ---------------------------------------------------------------------------
-
-function placeBuy(name: string, state: AssetState): string {
-  const spend = (totalEquity() * BigInt(ENTRY_PCT)) / 100n;
-  state.pending = { kind: "buy", spend, qty: 0n, step: currentStep };
-  chosenAsset = name;
-  entryClose = state.mark;
-  // Lock the machine NOW, at placement time — not at fill time. The rest of
-  // this step's lines (for the other assets) must not be able to order too.
-  phase = "ordered";
-  return JSON.stringify({ action: "buy", pct: ENTRY_PCT });
+// Trailing return of an asset as an exact fraction latest/old, where "old"
+// is the close TRAILING_STEPS steps before the latest one (or the earliest
+// close on record when the history is shorter than that).
+function trailingFraction(state: AssetState): { num: bigint; den: bigint } {
+  const closes = state.closes;
+  const latest = closes[closes.length - 1];
+  const backIndex = Math.max(0, closes.length - 1 - TRAILING_STEPS);
+  return { num: latest, den: closes[backIndex] };
 }
 
-function placeSell(state: AssetState): string {
-  // Amount the ledger would sell for pct 100, capped at the whole position.
-  const amount = (((totalEquity() * BigInt(EXIT_PCT)) / 100n) * UNIT) / state.mark;
-  const qty = amount >= state.qty ? state.qty : amount;
-  state.pending = { kind: "sell", spend: 0n, qty, step: currentStep };
-  phase = "exiting";
-  return JSON.stringify({ action: "sell", pct: EXIT_PCT });
+// Is `candidate` strictly ahead of `incumbent` on trailing return?
+// Compared by cross-multiplication, so no floating point is involved.
+function isAhead(
+  candidate: { num: bigint; den: bigint },
+  incumbent: { num: bigint; den: bigint },
+): boolean {
+  return candidate.num * incumbent.den > incumbent.num * candidate.den;
 }
 
-function decide(name: string, state: AssetState): string {
+// Decide the answer for one input line. `state`/`open`/`close` describe the
+// asset named on the line; the pending order for that asset has already
+// been settled and its close has already been recorded by the caller.
+function decide(name: AssetName, state: AssetState, close: bigint): string {
   const hold = JSON.stringify({ action: "hold" });
 
-  // While an order for this asset is waiting to fill, always hold.
+  // While any order for this asset is still pending, do nothing with it.
   if (state.pending !== null) return hold;
 
-  if (phase === "watch") {
-    if (currentStep === ENTRY_STEP) {
-      // Buy only on the leader's own line: if the asset whose candle just
-      // arrived is the current leader, it becomes the one and only entry.
-      if (currentLeader() === name && trailingReturn(state) !== null) {
-        return placeBuy(name, state);
+  // --- The single entry -------------------------------------------------
+  if (phase === "watching" && currentStep === ENTRY_STEP) {
+    // Rank every asset that has a price history. Assets whose line for
+    // this step has not arrived yet are ranked on their latest close,
+    // which is the best information available at this moment.
+    let leader: AssetName | null = null;
+    let leaderReturn: { num: bigint; den: bigint } | null = null;
+    for (const otherName of ASSET_NAMES) {
+      const other = assets.get(otherName)!;
+      if (other.closes.length === 0) continue;
+      const fraction = trailingFraction(other);
+      if (leaderReturn === null || isAhead(fraction, leaderReturn)) {
+        leader = otherName;
+        leaderReturn = fraction;
       }
-    } else if (currentStep === ENTRY_STEP + 1 && fallbackLeader === name) {
-      // Step 8 ended without any asset being leader on its own line (the
-      // lead changed hands mid-step). Fall back to the leader snapshot taken
-      // from the complete step-8 closes and enter on its own line now.
-      return placeBuy(name, state);
     }
-    return hold;
+
+    // Only the leader may be bought, and only on its own line.
+    if (leader !== name) return hold;
+
+    const equity = totalEquity();
+    const spend = (equity * BigInt(ENTRY_PCT)) / 100n;
+    if (spend <= 0n) return hold;
+    // The ledger rejects a buy that overruns the unreserved BTC balance.
+    if (spend > btcBalance - reservedSpends()) return hold;
+
+    state.pending = { side: "buy", step: currentStep, spend, qty: 0n };
+    heldAsset = name;
+    entryClose = close;
+    // Lock the machine NOW, at placement time — not at fill time. Without
+    // this, the remaining lines of this same step would each see a fresh
+    // "watching" state and could place extra orders.
+    phase = "buy-ordered";
+    return JSON.stringify({ action: "buy", pct: ENTRY_PCT });
   }
 
-  if (phase === "holding" && name === chosenAsset) {
-    const close = state.mark;
-    const gainedEnough = close * 1000n >= entryClose * TAKE_PROFIT_X1000;
-    const lostEnough = close * 1000n <= entryClose * STOP_LOSS_X1000;
-    const heldTooLong = currentStep - fillStep >= MAX_HOLD_STEPS;
-    if (gainedEnough || lostEnough || heldTooLong) {
-      return placeSell(state);
-    }
+  // --- The single exit --------------------------------------------------
+  if (phase === "holding" && heldAsset === name && state.qty > 0n) {
+    // Triggers are judged on this close, but the sell fills at the NEXT
+    // candle's open, so the realized exit can land a little past the
+    // ±1.5% band. That slippage is acceptable here: the position is only
+    // 20% of equity, and the time stop below caps how long it can drift.
+    const scaledClose = close * 1_000_000n;
+    const hitTarget = scaledClose >= entryClose * TAKE_PROFIT_PPM;
+    const hitStop = scaledClose <= entryClose * STOP_LOSS_PPM;
+    const heldLongEnough = currentStep - fillStep >= MAX_HOLD_STEPS;
+    if (!hitTarget && !hitStop && !heldLongEnough) return hold;
+
+    // Sell pct 100: sizing the order off the full equity (pct 100 of E)
+    // always covers the whole position, but run the ledger's own sell
+    // formula anyway so the mirrored quantity matches its books exactly.
+    let sellQty = (totalEquity() * SCALE) / close;
+    if (sellQty >= state.qty) sellQty = state.qty;
+    if (sellQty <= 0n) return hold;
+
+    state.pending = { side: "sell", step: currentStep, spend: 0n, qty: sellQty };
+    phase = "sell-ordered";
+    return JSON.stringify({ action: "sell", pct: 100 });
   }
 
+  // Every other phase (buy-ordered, sell-ordered, done, stuck-out) and
+  // every non-entry step: hold.
   return hold;
 }
 
 // ---------------------------------------------------------------------------
-// Main loop: one JSON line in, exactly one JSON line out
+// Line loop: one JSON decision line out for every candle line in.
 // ---------------------------------------------------------------------------
+type CandleLine = {
+  asset: string;
+  t: number;
+  open: string;
+  close: string;
+};
 
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const reader = readline.createInterface({ input: process.stdin });
 
-rl.on("line", (line) => {
-  if (line.trim() === "") return;
-  const candle = JSON.parse(line);
-  const name: string = candle.asset;
-  const state = assets.get(name);
-  if (state === undefined) {
-    process.stdout.write(JSON.stringify({ action: "hold" }) + "\n");
-    return;
+reader.on("line", (rawLine) => {
+  const raw = rawLine.trim();
+  if (raw === "") return; // blank lines carry no candle; emit nothing
+
+  const candle = JSON.parse(raw) as CandleLine;
+  const stamp = String(candle.t);
+  if (stamp !== lastTimestamp) {
+    lastTimestamp = stamp;
+    currentStep += 1;
   }
 
-  // Advance the step counter when a new timestamp shows up.
-  const tKey = String(candle.t);
-  if (tKey !== lastT) {
-    lastT = tKey;
-    currentStep += 1;
-    // First line of the step after entry: if step 8 produced no order,
-    // snapshot the leader from the closes as they stood at the end of
-    // step 8 (this line's candle has not been folded in yet).
-    if (currentStep === ENTRY_STEP + 1 && phase === "watch") {
-      fallbackLeader = currentLeader();
-    }
+  const name = candle.asset as AssetName;
+  const state = assets.get(name);
+  if (state === undefined) {
+    // An asset outside the known three: nothing to mirror, still answer.
+    process.stdout.write(JSON.stringify({ action: "hold" }) + "\n");
+    return;
   }
 
   const open = BigInt(candle.open);
   const close = BigInt(candle.close);
 
-  // Fills happen at this step's opens, before the step's decisions.
+  // Order of operations per line, mirroring the ledger: first settle a
+  // pending order for this asset at this candle's open, then record the
+  // close as the new mark, then decide.
   settlePending(name, state, open);
-
-  // Fold this candle into the mirror, then decide on it.
   state.closes.push(close);
   state.mark = close;
 
-  process.stdout.write(decide(name, state) + "\n");
+  process.stdout.write(decide(name, state, close) + "\n");
 });
